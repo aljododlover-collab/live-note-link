@@ -1,0 +1,22 @@
+name: Release plugin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish release with plugin files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(jq -r .version manifest.json)
+          gh release delete "$VERSION" --yes --cleanup-tag || true
+          gh release create "$VERSION" main.js manifest.json styles.css --title "$VERSION" --notes "Live Note Link $VERSION"
