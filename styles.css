@@ -1,0 +1,4 @@
+.lnl-status { cursor: pointer; }
+.lnl-status:empty { display: none; }
+.lnl-share-row .setting-item-name { word-break: break-all; }
+.lnl-modal-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
