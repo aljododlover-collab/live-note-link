@@ -122,7 +122,7 @@ module.exports = class LiveNoteLink extends Plugin {
       if (!(file instanceof TFile)) return;
       const s = this.getShare(file);
       if (s && !s.paused) this.schedule(file);
-      if (file.extension === 'md') this.touchFolders(file.path);
+      if (file.extension === 'md') { this.touchFolders(file.path); this.touchDependents(file.path); }
     }));
 
     // Typing in the editor (fires even before Obsidian writes the file to disk)
@@ -131,6 +131,7 @@ module.exports = class LiveNoteLink extends Plugin {
       if (!(file instanceof TFile)) return;
       const s = this.getShare(file);
       if (s && !s.paused) this.schedule(file);
+      if (file.extension === 'md') this.touchDependents(file.path);
       if (file.extension === 'md' && this.foldersFor(file.path).length) {
         this.dirty.add(file.path);
         this.touchFolders(file.path);
@@ -280,6 +281,73 @@ module.exports = class LiveNoteLink extends Plugin {
     return await this.app.vault.read(file);
   }
 
+  // Text that the link shows: the note, with every ![[embedded note]] replaced
+  // by that note's text (readers can't open the other notes).
+  async publishedContent(file) {
+    const deps = new Set();
+    const raw = await this.getContent(file);
+    const content = await this.expandEmbeds(raw, file.path, 0, new Set([file.path + '#']), deps);
+    return { content, deps: Array.from(deps) };
+  }
+
+  async expandEmbeds(text, sourcePath, depth, seen, deps) {
+    if (depth > 3 || text.indexOf('![[') === -1) return text;
+    const re = /!\[\[([^\]]+)\]\]/g;
+    const out = [];
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      out.push(text.slice(last, m.index));
+      last = re.lastIndex;
+      const target = m[1].split('|')[0];
+      const h = target.indexOf('#');
+      const linkpath = (h >= 0 ? target.slice(0, h) : target).trim();
+      const sub = h >= 0 ? target.slice(h + 1).trim() : '';
+      let f = null;
+      try {
+        f = linkpath ? this.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath)
+                     : this.app.vault.getAbstractFileByPath(sourcePath);
+      } catch (e) { /* ignore */ }
+      const key = f ? f.path + '#' + sub : '';
+      if (!(f instanceof TFile) || f.extension !== 'md' || seen.has(key)) { out.push(m[0]); continue; }
+      deps.add(f.path);
+      let body = sub ? this.section(f, await this.app.vault.cachedRead(f), sub) : await this.getContent(f);
+      if (body === null) { out.push(m[0]); continue; }
+      body = body.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(\r?\n|$)/, '');
+      const seen2 = new Set(seen); seen2.add(key);
+      body = (await this.expandEmbeds(body, f.path, depth + 1, seen2, deps)).trim();
+      out.push('\n\n' + (sub ? '' : '### ' + f.basename + '\n\n') + body + '\n\n');
+    }
+    out.push(text.slice(last));
+    return out.join('');
+  }
+
+  // part of a note: "#heading" or "#^block-id"
+  section(file, text, sub) {
+    const cache = this.app.metadataCache.getFileCache(file) || {};
+    if (sub.startsWith('^')) {
+      const b = cache.blocks && cache.blocks[sub.slice(1)];
+      if (!b) return null;
+      return text.slice(b.position.start.offset, b.position.end.offset).replace(/\s\^[\w-]+\s*$/, '');
+    }
+    const norm = s => String(s).trim().toLowerCase();
+    const hs = cache.headings || [];
+    const i = hs.findIndex(x => norm(x.heading) === norm(sub));
+    if (i < 0) return null;
+    let end = text.length;
+    for (let j = i + 1; j < hs.length; j++) if (hs[j].level <= hs[i].level) { end = hs[j].position.start.offset; break; }
+    return text.slice(hs[i].position.start.offset, end);
+  }
+
+  // a note that another shared note embeds changed: update that link too
+  touchDependents(path) {
+    for (const p of Object.keys(this.settings.shares)) {
+      const s = this.settings.shares[p];
+      if (!s || s.paused || !Array.isArray(s.deps) || !s.deps.includes(path)) continue;
+      const f = this.app.vault.getAbstractFileByPath(p);
+      if (f instanceof TFile) this.schedule(f);
+    }
+  }
+
   flushAll() {
     for (const [path, t] of Array.from(this.timers.entries())) {
       clearTimeout(t);
@@ -306,7 +374,7 @@ module.exports = class LiveNoteLink extends Plugin {
       const f = this.app.vault.getAbstractFileByPath(path);
       if (!(f instanceof TFile)) continue;
       try {
-        const content = await this.getContent(f);
+        const { content } = await this.publishedContent(f);
         if (hashText(content) !== s.hash || s.title !== f.basename) this.sync(f);
       } catch (e) { /* ignore */ }
     }
@@ -318,11 +386,11 @@ module.exports = class LiveNoteLink extends Plugin {
     if (this.getShare(file)) { await this.copyLink(file); return; }
     const n = new Notice('جاري النشر…', 0);
     try {
-      const content = await this.getContent(file);
+      const { content, deps } = await this.publishedContent(file);
       const body = this.gistBody(file, content);
       body.public = false; // secret gist: only people with the link can find it
       const g = await this.api('POST', '/gists', body);
-      this.settings.shares[file.path] = { id: g.id, paused: false, hash: hashText(content), title: file.basename, updated: Date.now() };
+      this.settings.shares[file.path] = { id: g.id, paused: false, hash: hashText(content), title: file.basename, updated: Date.now(), deps };
       await this.saveSettings();
       n.hide();
       await this.copyLink(file, 'تم النشر ✓ والرابط انتسخ');
@@ -366,7 +434,8 @@ module.exports = class LiveNoteLink extends Plugin {
     this.inFlight.add(path);
     this.refreshStatus();
     try {
-      const content = await this.getContent(file);
+      const { content, deps } = await this.publishedContent(file);
+      s.deps = deps;
       const h = hashText(content);
       if (manual || h !== s.hash || s.title !== file.basename) {
         await this.api('PATCH', '/gists/' + s.id, this.gistBody(file, content));
