@@ -1,7 +1,7 @@
 {
   "id": "live-note-link",
   "name": "Live Note Link",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.4.0",
   "description": "Share notes, folders or the whole vault as live, read-only links that update every time you save. Free: uses a secret GitHub Gist and a viewer page on GitHub Pages.",
   "author": "",
